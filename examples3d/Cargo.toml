@@ -10,6 +10,7 @@ parallel = ["rapier3d/parallel", "rapier_testbed3d/parallel"]
 simd-stable = ["rapier3d/simd-stable"]
 simd-nightly = ["rapier3d/simd-nightly"]
 other-backends = ["rapier_testbed3d/other-backends"]
+gpu-acceleration = ["rapier3d/gpu-acceleration"]
 enhanced-determinism = ["rapier3d/enhanced-determinism"]
 
 [dependencies]
@@ -34,6 +35,11 @@ path = "../crates/rapier3d"
 [dependencies.rapier3d-urdf]
 path = "../crates/rapier3d-urdf"
 features = ["stl"]
+
+[[bin]]
+name = "gpu_benchmark"
+path = "./gpu_benchmark.rs"
+required-features = ["gpu-acceleration"]
 
 [[bin]]
 name = "all_examples3"

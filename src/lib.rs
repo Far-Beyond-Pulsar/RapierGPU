@@ -169,6 +169,9 @@ pub mod geometry;
 pub mod pipeline;
 pub mod utils;
 
+#[cfg(all(feature = "gpu-acceleration", feature = "f32"))]
+pub mod gpu;
+
 /// Elementary mathematical entities (vectors, matrices, isometries, etc).
 pub mod math {
     pub use parry::math::*;

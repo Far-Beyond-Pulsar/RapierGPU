@@ -54,6 +54,8 @@ enhanced-determinism = ["simba/libm_force", "parry3d/enhanced-determinism"]
 debug-render = []
 profiler = ["dep:web-time"] # Enables the internal profiler.
 
+gpu-acceleration = ["dep:wgpu", "dep:bytemuck", "dep:pollster"] # Rigid body integration on the GPU
+
 # Feature used for debugging only.
 debug-disable-legitimate-fe-exceptions = []
 
@@ -95,6 +97,11 @@ static_assertions = "1"
 
 # TODO: should be re-exported from simba
 wide = "0.7.1"
+
+# GPU acceleration dependencies
+wgpu = { version = "22", optional = true }
+bytemuck = { version = "1.14", optional = true, features = ["derive"] }
+pollster = { version = "0.3", optional = true }
 
 [dev-dependencies]
 bincode = "1"
