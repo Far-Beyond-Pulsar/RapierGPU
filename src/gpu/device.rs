@@ -24,9 +24,6 @@ pub enum GpuError {
     #[error("Failed to request device: {0}")]
     DeviceRequest(#[from] wgpu::RequestDeviceError),
     
-    #[error("Compute shaders not supported on this device")]
-    ComputeNotSupported,
-    
     #[error("Insufficient GPU memory (required: {required} bytes, available: {available} bytes)")]
     InsufficientMemory { required: u64, available: u64 },
 }
@@ -57,53 +54,42 @@ impl GpuContext {
 
     /// Async version of `new()` for async runtimes.
     pub async fn new_async() -> Result<Self, GpuError> {
+        Self::with_adapter_options(wgpu::Backends::all(), false).await
+    }
+
+    /// Creates a context on the given backends. `force_fallback_adapter` picks a software
+    /// adapter (WARP on Windows), which needs no graphics card.
+    pub async fn with_adapter_options(
+        backends: wgpu::Backends,
+        force_fallback_adapter: bool,
+    ) -> Result<Self, GpuError> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::all(),
+            backends,
             ..Default::default()
         });
-
-        // Request adapter with preference for discrete GPU
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 compatible_surface: None,
-                force_fallback_adapter: false,
+                force_fallback_adapter,
             })
             .await
             .ok_or(GpuError::NoAdapter)?;
 
         let adapter_info = adapter.get_info();
         log::info!("Selected GPU: {} ({:?})", adapter_info.name, adapter_info.backend);
-        log::info!("GPU Type: {:?}", adapter_info.device_type);
 
-        // Verify compute shader support
-        let features = adapter.features();
-        if !features.contains(wgpu::Features::empty()) {
-            // Basic compute is always available in WebGPU
-            log::debug!("Compute shaders supported");
-        }
-
-        // Request device with required features
         let (device, queue) = adapter
             .request_device(
                 &wgpu::DeviceDescriptor {
                     label: Some("Rapier GPU Device"),
-                    required_features: wgpu::Features::empty(), // Compute is baseline
-                    required_limits: wgpu::Limits {
-                        max_compute_workgroup_size_x: 256,
-                        max_compute_workgroup_size_y: 256,
-                        max_compute_workgroup_size_z: 64,
-                        max_compute_invocations_per_workgroup: 256,
-                        max_compute_workgroups_per_dimension: 65535,
-                        ..Default::default()
-                    },
+                    required_features: wgpu::Features::empty(),
+                    required_limits: wgpu::Limits::default(),
                     memory_hints: Default::default(),
                 },
                 None,
             )
             .await?;
-
-        log::info!("GPU device initialized successfully");
 
         Ok(Self {
             device: Arc::new(device),
@@ -146,26 +132,5 @@ impl GpuContext {
             limits.max_compute_workgroup_size_y,
             limits.max_compute_workgroup_size_z,
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_gpu_context_creation() {
-        // This test requires a GPU to be available
-        if let Ok(ctx) = GpuContext::new() {
-            let info = ctx.adapter_info();
-            println!("GPU: {} ({:?})", info.name, info.backend);
-            
-            let (x, y, z) = ctx.max_workgroup_size();
-            assert!(x >= 256, "Workgroup X size too small");
-            assert!(y >= 256, "Workgroup Y size too small");
-            assert!(z >= 64, "Workgroup Z size too small");
-        } else {
-            println!("Skipping GPU test - no suitable GPU found");
-        }
     }
 }

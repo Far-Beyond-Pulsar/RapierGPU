@@ -1,69 +1,40 @@
-//! GPU acceleration module using WGPU compute shaders.
+//! Rigid body integration in WGPU compute shaders (feature `gpu-acceleration`, `f32` only).
 //!
-//! This module provides GPU-accelerated implementations of compute-intensive
-//! physics operations including collision detection, constraint solving, and
-//! integration. It's designed as an optional, incremental enhancement that
-//! coexists with the existing CPU implementation.
-//!
-//! # Features
-//!
-//! Enable GPU acceleration with the `gpu-acceleration` feature flag:
-//! ```toml
-//! rapier3d = { version = "0.32", features = ["gpu-acceleration"] }
-//! ```
-//!
-//! # Architecture
-//!
-//! - **GpuContext**: Manages WGPU device and queue lifecycle
-//! - **BufferManager**: Handles CPU↔GPU data transfers
-//! - **GpuIntegrator**: Position/velocity integration on GPU
-//! - **GpuBroadPhase**: BVH-based collision detection (future)
-//! - **GpuConstraintSolver**: Constraint resolution (future)
-//!
-//! # Example
+//! [`GpuIntegrator`] computes, for bodies that stay on the GPU, what a step of the
+//! physics pipeline with one solver iteration computes for bodies without contacts or
+//! joints: external forces and gravity, the pose update about the center of mass, then
+//! damping. Collision detection, contacts, joints, CCD, sleeping and gyroscopic forces
+//! stay on the CPU and are not part of it.
 //!
 //! ```no_run
-//! # #[cfg(feature = "gpu-acceleration")]
-//! # {
-//! use rapier3d::prelude::*;
-//! use rapier3d::gpu::GpuContext;
+//! # #[cfg(feature = "dim3")]
+//! # fn example(bodies: &rapier3d::dynamics::RigidBodySet) {
+//! use rapier3d::gpu::{BufferManager, GpuContext, GpuIntegrator};
 //!
-//! // Initialize GPU context
-//! let gpu_ctx = GpuContext::new().expect("Failed to initialize GPU");
-//!
-//! // Use in physics pipeline (future API)
-//! let pipeline = PhysicsPipeline::new()
-//!     .with_gpu_context(gpu_ctx);
+//! let context = GpuContext::new().expect("no GPU");
+//! let manager = BufferManager::new(context.device.clone(), context.queue.clone());
+//! let mut buffer = manager.create_rigid_body_buffer(bodies.len());
+//! manager.upload_rigid_bodies(bodies, &mut buffer);
+//! let integrator = GpuIntegrator::new(&context.device);
+//! let gravity = [0.0, -9.81, 0.0];
+//! integrator.integrate(&context.device, &context.queue, &buffer, 1.0 / 60.0, gravity, false);
+//! let state = manager.download_full_state(&buffer);
 //! # }
 //! ```
 
-#[cfg(feature = "gpu-acceleration")]
-mod device;
-#[cfg(feature = "gpu-acceleration")]
 mod buffer_manager;
-#[cfg(feature = "gpu-acceleration")]
-mod pipeline;
-#[cfg(feature = "gpu-acceleration")]
+mod device;
 mod integrator;
-#[cfg(feature = "gpu-acceleration")]
 mod resident_state;
-#[cfg(feature = "gpu-acceleration")]
+#[cfg(test)]
 mod tests;
 
-#[cfg(feature = "gpu-acceleration")]
-pub use device::GpuContext;
-#[cfg(feature = "gpu-acceleration")]
 pub use buffer_manager::{
-    BufferManager, RigidBodyGpuBuffer,
-    GpuVector3, GpuRotation, GpuMatrix3, GpuFullState,
+    BufferManager, GpuBodyConstants, GpuFullState, GpuRotation, GpuVector3, RigidBodyGpuBuffer,
 };
-#[cfg(feature = "gpu-acceleration")]
-pub use pipeline::GpuComputePipeline;
-#[cfg(feature = "gpu-acceleration")]
+pub use device::{GpuContext, GpuError};
 pub use integrator::GpuIntegrator;
-#[cfg(feature = "gpu-acceleration")]
 pub use resident_state::GpuResidentState;
 
-/// Re-export WGPU types for convenience
-#[cfg(feature = "gpu-acceleration")]
+/// Re-export of the WGPU version this module uses.
 pub use wgpu;

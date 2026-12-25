@@ -1,474 +1,360 @@
-//! GPU buffer management for physics data.
+//! GPU buffers holding the rigid bodies, and the transfers to and from them.
 
-use crate::dynamics::RigidBodySet;
-use crate::math::Real;
-
-#[cfg(feature = "dim3")]
-use crate::glamx::{Vec3, Quat};
-#[cfg(feature = "dim2")]
-use crate::glamx::Vec2;
-
-use wgpu;
+use crate::dynamics::{LockedAxes, RigidBody, RigidBodySet, RigidBodyType};
 use bytemuck::{Pod, Zeroable};
+use std::sync::Arc;
 
-/// GPU-friendly representation of rigid body data using Structure-of-Arrays layout.
-///
-/// This layout optimizes for coalesced GPU memory access by grouping similar
-/// data types together rather than per-body structures.
+/// A vector padded to 16 bytes. In 2D, `z` is 0 for linear values and the angle for
+/// angular ones.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct GpuVector3 {
+    /// First component.
+    pub x: f32,
+    /// Second component.
+    pub y: f32,
+    /// Third component.
+    pub z: f32,
+    /// Padding.
+    pub _padding: f32,
+}
+
+/// A rotation: a quaternion `[x, y, z, w]` in 3D, `[angle, 0, 0, 0]` in 2D.
+pub type GpuRotation = [f32; 4];
+
+/// The properties of a body that integration reads and never writes.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct GpuBodyConstants {
+    /// Local center of mass; `w` is 1 if the body moves, 0 if it must not be touched.
+    pub local_com: [f32; 4],
+    /// Rotation from the principal inertia axes to the body axes.
+    pub principal_frame: [f32; 4],
+    /// Principal inverse inertia; `w` holds the locked world rotation axes as bits.
+    pub inv_inertia: [f32; 4],
+    /// Inverse mass per world axis (0 on locked axes); `w` is the gravity scale.
+    pub mass: [f32; 4],
+    /// Linear and angular damping.
+    pub damping: [f32; 4],
+}
+
+/// Rigid body data as a structure of arrays.
 pub struct RigidBodyGpuBuffer {
-    // Position data
+    /// Body translations.
     pub positions_buffer: wgpu::Buffer,
+    /// Body rotations.
     pub rotations_buffer: wgpu::Buffer,
-    
-    // Velocity data
+    /// Linear velocities of the centers of mass.
     pub lin_velocities_buffer: wgpu::Buffer,
+    /// Angular velocities.
     pub ang_velocities_buffer: wgpu::Buffer,
-    
-    // Force accumulation
+    /// External forces (gravity excluded).
     pub forces_buffer: wgpu::Buffer,
+    /// External torques.
     pub torques_buffer: wgpu::Buffer,
-    
-    // Mass properties
-    pub inv_masses_buffer: wgpu::Buffer,
-    pub inv_inertias_buffer: wgpu::Buffer,
-    
-    // Metadata
+    /// [`GpuBodyConstants`] per body.
+    pub constants_buffer: wgpu::Buffer,
+    /// Number of bodies in use.
     pub body_count: usize,
+    /// Number of bodies there is room for.
     pub capacity: usize,
 }
 
-/// Position data for GPU (3D vector).
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Pod, Zeroable)]
-pub struct GpuVector3 {
-    pub x: f32,
-    pub y: f32,
-    pub z: f32,
-    pub _padding: f32, // Align to 16 bytes
+const STRIDES: [usize; 7] = [16, 16, 16, 16, 16, 16, size_of::<GpuBodyConstants>()];
+
+impl RigidBodyGpuBuffer {
+    pub(crate) fn buffers(&self) -> [&wgpu::Buffer; 7] {
+        [
+            &self.positions_buffer,
+            &self.rotations_buffer,
+            &self.lin_velocities_buffer,
+            &self.ang_velocities_buffer,
+            &self.forces_buffer,
+            &self.torques_buffer,
+            &self.constants_buffer,
+        ]
+    }
 }
 
-/// Rotation data for GPU (quaternion in 3D, angle in 2D).
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Pod, Zeroable)]
-pub struct GpuRotation {
-    #[cfg(feature = "dim3")]
-    pub x: f32,
-    #[cfg(feature = "dim3")]
-    pub y: f32,
-    #[cfg(feature = "dim3")]
-    pub z: f32,
-    #[cfg(feature = "dim3")]
-    pub w: f32,
-    
-    #[cfg(feature = "dim2")]
-    pub angle: f32,
-    #[cfg(feature = "dim2")]
-    pub _padding: [f32; 3],
-}
-
-/// 3x3 matrix for inertia tensors (stored as row-major).
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Pod, Zeroable)]
-pub struct GpuMatrix3 {
-    pub data: [f32; 12], // 3x3 matrix + padding to 4x3
-}
-
-/// All four mutable body-state arrays downloaded from the GPU in one pass.
+/// The four arrays integration writes, as read back from the GPU.
+#[derive(Default)]
 pub struct GpuFullState {
+    /// Body translations.
     pub positions: Vec<GpuVector3>,
+    /// Body rotations.
     pub rotations: Vec<GpuRotation>,
+    /// Linear velocities.
     pub lin_velocities: Vec<GpuVector3>,
+    /// Angular velocities.
     pub ang_velocities: Vec<GpuVector3>,
 }
 
-/// Manages GPU buffer lifecycle and CPU↔GPU transfers.
+/// One body in the layout of the buffers, in the order of `RigidBodyGpuBuffer::buffers`.
+struct BodyData {
+    state: [[f32; 4]; 6],
+    constants: GpuBodyConstants,
+}
+
+fn body_data(body: &RigidBody) -> BodyData {
+    let pose = body.position();
+    let mprops = &body.mass_properties().local_mprops;
+    let dynamic = body.body_type() == RigidBodyType::Dynamic;
+    let moves = body.is_enabled()
+        && !body.is_sleeping()
+        && matches!(
+            body.body_type(),
+            RigidBodyType::Dynamic | RigidBodyType::KinematicVelocityBased
+        );
+    let locked = body.locked_axes();
+    let inv_mass = |axis: LockedAxes| {
+        if dynamic && !locked.contains(axis) {
+            mprops.inv_mass
+        } else {
+            0.0
+        }
+    };
+    let locked_bit = |axis: LockedAxes, bit: u32| {
+        if !dynamic || locked.contains(axis) {
+            bit
+        } else {
+            0
+        }
+    };
+
+    let t = pose.translation;
+    let v = body.linvel();
+    let f = body.user_force();
+    let com = mprops.local_com;
+
+    #[cfg(feature = "dim3")]
+    {
+        let r = pose.rotation;
+        let w = body.angvel();
+        let torque = body.user_torque();
+        let q = mprops.principal_inertia_local_frame;
+        let i = mprops.inv_principal_inertia;
+        let locks = locked_bit(LockedAxes::ROTATION_LOCKED_X, 1)
+            | locked_bit(LockedAxes::ROTATION_LOCKED_Y, 2)
+            | locked_bit(LockedAxes::ROTATION_LOCKED_Z, 4);
+        BodyData {
+            state: [
+                [t.x, t.y, t.z, 0.0],
+                [r.x, r.y, r.z, r.w],
+                [v.x, v.y, v.z, 0.0],
+                [w.x, w.y, w.z, 0.0],
+                [f.x, f.y, f.z, 0.0],
+                [torque.x, torque.y, torque.z, 0.0],
+            ],
+            constants: GpuBodyConstants {
+                local_com: [com.x, com.y, com.z, moves as u32 as f32],
+                principal_frame: [q.x, q.y, q.z, q.w],
+                inv_inertia: [i.x, i.y, i.z, locks as f32],
+                mass: [
+                    inv_mass(LockedAxes::TRANSLATION_LOCKED_X),
+                    inv_mass(LockedAxes::TRANSLATION_LOCKED_Y),
+                    inv_mass(LockedAxes::TRANSLATION_LOCKED_Z),
+                    body.gravity_scale(),
+                ],
+                damping: [body.linear_damping(), body.angular_damping(), 0.0, 0.0],
+            },
+        }
+    }
+    #[cfg(feature = "dim2")]
+    {
+        let locks = locked_bit(LockedAxes::ROTATION_LOCKED_Z, 4);
+        BodyData {
+            state: [
+                [t.x, t.y, 0.0, 0.0],
+                [pose.rotation.angle(), 0.0, 0.0, 0.0],
+                [v.x, v.y, 0.0, 0.0],
+                [0.0, 0.0, body.angvel(), 0.0],
+                [f.x, f.y, 0.0, 0.0],
+                [0.0, 0.0, body.user_torque(), 0.0],
+            ],
+            constants: GpuBodyConstants {
+                local_com: [com.x, com.y, 0.0, moves as u32 as f32],
+                principal_frame: [0.0, 0.0, 0.0, 1.0],
+                inv_inertia: [0.0, 0.0, mprops.inv_principal_inertia, locks as f32],
+                mass: [
+                    inv_mass(LockedAxes::TRANSLATION_LOCKED_X),
+                    inv_mass(LockedAxes::TRANSLATION_LOCKED_Y),
+                    0.0,
+                    body.gravity_scale(),
+                ],
+                damping: [body.linear_damping(), body.angular_damping(), 0.0, 0.0],
+            },
+        }
+    }
+}
+
+/// Creates the buffers and moves body data between the CPU and the GPU.
 pub struct BufferManager {
-    device: std::sync::Arc<wgpu::Device>,
-    queue: std::sync::Arc<wgpu::Queue>,
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
 }
 
 impl BufferManager {
     /// Creates a new buffer manager.
-    pub fn new(device: std::sync::Arc<wgpu::Device>, queue: std::sync::Arc<wgpu::Queue>) -> Self {
+    pub fn new(device: Arc<wgpu::Device>, queue: Arc<wgpu::Queue>) -> Self {
         Self { device, queue }
     }
 
-    /// Creates GPU buffers for rigid body data.
-    ///
-    /// # Arguments
-    ///
-    /// * `capacity` - Maximum number of bodies to allocate space for
+    /// Creates GPU buffers with room for `capacity` bodies.
     pub fn create_rigid_body_buffer(&self, capacity: usize) -> RigidBodyGpuBuffer {
-        let create_buffer = |label: &str, size: usize| {
+        let capacity = capacity.max(1);
+        let create = |label: &str, stride: usize| {
             self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
-                size: size as u64,
-                usage: wgpu::BufferUsages::STORAGE 
-                    | wgpu::BufferUsages::COPY_DST 
+                size: (stride * capacity) as u64,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
                     | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             })
         };
 
-        let vec3_size = std::mem::size_of::<GpuVector3>() * capacity;
-        let rot_size = std::mem::size_of::<GpuRotation>() * capacity;
-        let scalar_size = std::mem::size_of::<f32>() * capacity;
-        let mat3_size = std::mem::size_of::<GpuMatrix3>() * capacity;
-
         RigidBodyGpuBuffer {
-            positions_buffer: create_buffer("RigidBody Positions", vec3_size),
-            rotations_buffer: create_buffer("RigidBody Rotations", rot_size),
-            lin_velocities_buffer: create_buffer("RigidBody Linear Velocities", vec3_size),
-            ang_velocities_buffer: create_buffer("RigidBody Angular Velocities", vec3_size),
-            forces_buffer: create_buffer("RigidBody Forces", vec3_size),
-            torques_buffer: create_buffer("RigidBody Torques", vec3_size),
-            inv_masses_buffer: create_buffer("RigidBody Inverse Masses", scalar_size),
-            inv_inertias_buffer: create_buffer("RigidBody Inverse Inertias", mat3_size),
+            positions_buffer: create("RigidBody positions", STRIDES[0]),
+            rotations_buffer: create("RigidBody rotations", STRIDES[1]),
+            lin_velocities_buffer: create("RigidBody linear velocities", STRIDES[2]),
+            ang_velocities_buffer: create("RigidBody angular velocities", STRIDES[3]),
+            forces_buffer: create("RigidBody forces", STRIDES[4]),
+            torques_buffer: create("RigidBody torques", STRIDES[5]),
+            constants_buffer: create("RigidBody constants", STRIDES[6]),
             body_count: 0,
             capacity,
         }
     }
 
-    /// Uploads rigid body data from CPU to GPU.
+    /// Uploads all bodies, in the iteration order of the set. Bodies beyond the
+    /// capacity are left out.
     ///
-    /// # Arguments
-    ///
-    /// * `bodies` - The rigid body set to upload
-    /// * `gpu_buffer` - The GPU buffer to write to
-    pub fn upload_rigid_bodies(
-        &self,
-        bodies: &RigidBodySet,
-        gpu_buffer: &mut RigidBodyGpuBuffer,
-    ) {
-        let body_count = bodies.len();
-        
-        if body_count > gpu_buffer.capacity {
+    /// Mass properties are read as the body holds them: call
+    /// `RigidBody::recompute_mass_properties_from_colliders` if the set was never stepped.
+    pub fn upload_rigid_bodies(&self, bodies: &RigidBodySet, gpu_buffer: &mut RigidBodyGpuBuffer) {
+        if bodies.len() > gpu_buffer.capacity {
             log::warn!(
                 "Body count ({}) exceeds GPU buffer capacity ({}). Truncating.",
-                body_count,
+                bodies.len(),
                 gpu_buffer.capacity
             );
         }
+        gpu_buffer.body_count = bodies.len().min(gpu_buffer.capacity);
 
-        let count = body_count.min(gpu_buffer.capacity);
-        gpu_buffer.body_count = count;
-
-        // Prepare CPU-side data in SoA layout
-        let mut positions = Vec::with_capacity(count);
-        let mut rotations = Vec::with_capacity(count);
-        let mut lin_vels = Vec::with_capacity(count);
-        let mut ang_vels = Vec::with_capacity(count);
-        let mut forces = Vec::with_capacity(count);
-        let mut torques = Vec::with_capacity(count);
-        let mut inv_masses = Vec::with_capacity(count);
-        let mut inv_inertias = Vec::with_capacity(count);
-
-        for (_handle, body) in bodies.iter().take(count) {
-            let pos = &body.position().translation;
-            #[cfg(feature = "dim3")]
-            positions.push(Self::vector_to_gpu_from_vec3(pos));
-            #[cfg(feature = "dim2")]
-            positions.push(Self::vector_to_gpu_from_vec2(pos));
-            
-            #[cfg(feature = "dim3")]
-            rotations.push(Self::rotation_to_gpu(&body.position().rotation));
-            #[cfg(feature = "dim2")]
-            rotations.push(Self::rotation_to_gpu(&body.position().rotation));
-            
-            let vel = body.linvel();
-            #[cfg(feature = "dim3")]
-            lin_vels.push(Self::vector_to_gpu_from_vec3(&vel));
-            #[cfg(feature = "dim2")]
-            lin_vels.push(Self::vector_to_gpu_from_vec2(&vel));
-            
-            #[cfg(feature = "dim3")]
-            {
-                let angvel = body.angvel();
-                ang_vels.push(GpuVector3 {
-                    x: angvel.x,
-                    y: angvel.y,
-                    z: angvel.z,
-                    _padding: 0.0,
-                });
-            }
-            #[cfg(feature = "dim2")]
-            {
-                let angvel = body.angvel();
-                ang_vels.push(GpuVector3 {
-                    x: 0.0,
-                    y: 0.0,
-                    z: angvel,
-                    _padding: 0.0,
-                });
-            }
-            
-            // User forces
-            let force = body.user_force();
-            #[cfg(feature = "dim3")]
-            forces.push(Self::vector_to_gpu_from_vec3(&force));
-            #[cfg(feature = "dim2")]
-            forces.push(Self::vector_to_gpu_from_vec2(&force));
-            
-            #[cfg(feature = "dim3")]
-            {
-                let torque = body.user_torque();
-                torques.push(GpuVector3 {
-                    x: torque.x,
-                    y: torque.y,
-                    z: torque.z,
-                    _padding: 0.0,
-                });
-            }
-            #[cfg(feature = "dim2")]
-            {
-                let torque = body.user_torque();
-                torques.push(GpuVector3 {
-                    x: 0.0,
-                    y: 0.0,
-                    z: torque,
-                    _padding: 0.0,
-                });
-            }
-            
-            let inv_mass = body.mass_properties().local_mprops.inv_mass;
-            inv_masses.push(inv_mass);
-            
-            #[cfg(feature = "dim3")]
-            {
-                // SdpMatrix3 is symmetric, extract as Matrix3
-                let inv_inertia = body.mass_properties().effective_world_inv_inertia;
-                let mut data = [0.0f32; 12];
-                // SdpMatrix3 stores only 6 unique values (symmetric)
-                data[0] = inv_inertia.m11;
-                data[1] = inv_inertia.m12;
-                data[2] = inv_inertia.m13;
-                data[4] = inv_inertia.m12; // symmetric
-                data[5] = inv_inertia.m22;
-                data[6] = inv_inertia.m23;
-                data[8] = inv_inertia.m13; // symmetric
-                data[9] = inv_inertia.m23; // symmetric
-                data[10] = inv_inertia.m33;
-                inv_inertias.push(GpuMatrix3 { data });
-            }
-            #[cfg(feature = "dim2")]
-            {
-                let inv_inertia = body.mass_properties().effective_world_inv_inertia;
-                inv_inertias.push(GpuMatrix3 {
-                    data: [inv_inertia, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-                });
-            }
+        let data: Vec<_> = bodies
+            .iter()
+            .take(gpu_buffer.body_count)
+            .map(|(_, body)| body_data(body))
+            .collect();
+        if data.is_empty() {
+            return;
         }
 
-        // Upload to GPU
-        self.queue.write_buffer(&gpu_buffer.positions_buffer, 0, bytemuck::cast_slice(&positions));
-        self.queue.write_buffer(&gpu_buffer.rotations_buffer, 0, bytemuck::cast_slice(&rotations));
-        self.queue.write_buffer(&gpu_buffer.lin_velocities_buffer, 0, bytemuck::cast_slice(&lin_vels));
-        self.queue.write_buffer(&gpu_buffer.ang_velocities_buffer, 0, bytemuck::cast_slice(&ang_vels));
-        self.queue.write_buffer(&gpu_buffer.forces_buffer, 0, bytemuck::cast_slice(&forces));
-        self.queue.write_buffer(&gpu_buffer.torques_buffer, 0, bytemuck::cast_slice(&torques));
-        self.queue.write_buffer(&gpu_buffer.inv_masses_buffer, 0, bytemuck::cast_slice(&inv_masses));
-        self.queue.write_buffer(&gpu_buffer.inv_inertias_buffer, 0, bytemuck::cast_slice(&inv_inertias));
+        let buffers = gpu_buffer.buffers();
+        for (array, buffer) in buffers[..6].iter().enumerate() {
+            let values: Vec<[f32; 4]> = data.iter().map(|b| b.state[array]).collect();
+            self.queue
+                .write_buffer(buffer, 0, bytemuck::cast_slice(&values));
+        }
+        let constants: Vec<_> = data.iter().map(|b| b.constants).collect();
+        self.queue
+            .write_buffer(buffers[6], 0, bytemuck::cast_slice(&constants));
     }
 
-    /// Download rigid body data from GPU back to CPU.
-    /// Returns vectors of positions and velocities in SoA layout.
-    pub fn download_rigid_bodies(&self, gpu_buffer: &RigidBodyGpuBuffer) -> (Vec<GpuVector3>, Vec<GpuVector3>) {
-        // Create staging buffers for readback
-        let positions_staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Positions Staging Buffer"),
-            size: (gpu_buffer.body_count * std::mem::size_of::<GpuVector3>()) as u64,
+    /// Uploads one body into the given slot.
+    pub(crate) fn upload_body(&self, index: usize, body: &RigidBody, gpu_buffer: &RigidBodyGpuBuffer) {
+        let data = body_data(body);
+        let buffers = gpu_buffer.buffers();
+        for (array, buffer) in buffers[..6].iter().enumerate() {
+            self.queue.write_buffer(
+                buffer,
+                (index * STRIDES[array]) as u64,
+                bytemuck::bytes_of(&data.state[array]),
+            );
+        }
+        self.queue.write_buffer(
+            buffers[6],
+            (index * STRIDES[6]) as u64,
+            bytemuck::bytes_of(&data.constants),
+        );
+    }
+
+    /// Copies the first `count` bodies of one set of buffers into another.
+    pub(crate) fn copy_bodies(&self, from: &RigidBodyGpuBuffer, to: &RigidBodyGpuBuffer, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        for ((from, to), stride) in from.buffers().iter().zip(to.buffers()).zip(STRIDES) {
+            encoder.copy_buffer_to_buffer(from, 0, to, 0, (count * stride) as u64);
+        }
+        let _ = self.queue.submit(Some(encoder.finish()));
+    }
+
+    /// Moves the body in slot `from` to slot `to`, keeping the state held on the GPU.
+    pub(crate) fn move_body(&self, from: usize, to: usize, gpu_buffer: &RigidBodyGpuBuffer) {
+        if from == to {
+            return;
+        }
+        // A buffer cannot be copied onto itself: go through a temporary one.
+        let temporary = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("RigidBody move"),
+            size: STRIDES[6] as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        for (buffer, stride) in gpu_buffer.buffers().iter().zip(STRIDES) {
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            let size = stride as u64;
+            encoder.copy_buffer_to_buffer(buffer, from as u64 * size, &temporary, 0, size);
+            encoder.copy_buffer_to_buffer(&temporary, 0, buffer, to as u64 * size, size);
+            let _ = self.queue.submit(Some(encoder.finish()));
+        }
+    }
+
+    fn read<T: Pod>(&self, buffer: &wgpu::Buffer, count: usize) -> Vec<T> {
+        if count == 0 {
+            return Vec::new();
+        }
+        let size = (count * size_of::<T>()) as u64;
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("RigidBody readback"),
+            size,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-
-        let velocities_staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Velocities Staging Buffer"),
-            size: (gpu_buffer.body_count * std::mem::size_of::<GpuVector3>()) as u64,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, size);
+        let _ = self.queue.submit(Some(encoder.finish()));
+        staging.slice(..).map_async(wgpu::MapMode::Read, |result| {
+            result.expect("Failed to map the readback buffer");
         });
-
-        // Create command encoder and copy data
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Download Encoder"),
-        });
-
-        encoder.copy_buffer_to_buffer(
-            &gpu_buffer.positions_buffer,
-            0,
-            &positions_staging,
-            0,
-            (gpu_buffer.body_count * std::mem::size_of::<GpuVector3>()) as u64,
-        );
-
-        encoder.copy_buffer_to_buffer(
-            &gpu_buffer.lin_velocities_buffer,
-            0,
-            &velocities_staging,
-            0,
-            (gpu_buffer.body_count * std::mem::size_of::<GpuVector3>()) as u64,
-        );
-
-        self.queue.submit(Some(encoder.finish()));
-
-        // Map and read the staging buffers
-        let positions_slice = positions_staging.slice(..);
-        let velocities_slice = velocities_staging.slice(..);
-
-        positions_slice.map_async(wgpu::MapMode::Read, |_| {});
-        velocities_slice.map_async(wgpu::MapMode::Read, |_| {});
-
-        self.device.poll(wgpu::Maintain::Wait);
-
-        let positions_data = positions_slice.get_mapped_range();
-        let velocities_data = velocities_slice.get_mapped_range();
-
-        let positions: Vec<GpuVector3> = bytemuck::cast_slice(&positions_data).to_vec();
-        let velocities: Vec<GpuVector3> = bytemuck::cast_slice(&velocities_data).to_vec();
-
-        drop(positions_data);
-        drop(velocities_data);
-        
-        positions_staging.unmap();
-        velocities_staging.unmap();
-
-        (positions, velocities)
+        let _ = self.device.poll(wgpu::Maintain::Wait);
+        let values = bytemuck::cast_slice(&staging.slice(..).get_mapped_range()).to_vec();
+        staging.unmap();
+        values
     }
 
-    /// Download all four mutable state arrays from GPU in a single command pass.
-    ///
-    /// Returns positions, rotations, linear velocities, and angular velocities
-    /// exactly as they exist on the GPU after integration.
+    /// Reads back positions and linear velocities.
+    pub fn download_rigid_bodies(
+        &self,
+        gpu_buffer: &RigidBodyGpuBuffer,
+    ) -> (Vec<GpuVector3>, Vec<GpuVector3>) {
+        let n = gpu_buffer.body_count;
+        (
+            self.read(&gpu_buffer.positions_buffer, n),
+            self.read(&gpu_buffer.lin_velocities_buffer, n),
+        )
+    }
+
+    /// Reads back positions, rotations and both velocities.
     pub fn download_full_state(&self, gpu_buffer: &RigidBodyGpuBuffer) -> GpuFullState {
         let n = gpu_buffer.body_count;
-        let vec3_bytes = (n * std::mem::size_of::<GpuVector3>()) as u64;
-        let rot_bytes  = (n * std::mem::size_of::<GpuRotation>()) as u64;
-
-        let make_staging = |label: &'static str, size: u64| {
-            self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        };
-
-        let pos_stg = make_staging("pos_staging",    vec3_bytes);
-        let rot_stg = make_staging("rot_staging",    rot_bytes);
-        let lv_stg  = make_staging("linvel_staging", vec3_bytes);
-        let av_stg  = make_staging("angvel_staging", vec3_bytes);
-
-        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Full State Download"),
-        });
-        enc.copy_buffer_to_buffer(&gpu_buffer.positions_buffer,      0, &pos_stg, 0, vec3_bytes);
-        enc.copy_buffer_to_buffer(&gpu_buffer.rotations_buffer,       0, &rot_stg, 0, rot_bytes);
-        enc.copy_buffer_to_buffer(&gpu_buffer.lin_velocities_buffer,  0, &lv_stg,  0, vec3_bytes);
-        enc.copy_buffer_to_buffer(&gpu_buffer.ang_velocities_buffer,  0, &av_stg,  0, vec3_bytes);
-        self.queue.submit(Some(enc.finish()));
-
-        pos_stg.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        rot_stg.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        lv_stg.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        av_stg.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-
-        self.device.poll(wgpu::Maintain::Wait);
-
-        let positions = {
-            let data = pos_stg.slice(..).get_mapped_range();
-            bytemuck::cast_slice::<u8, GpuVector3>(&data).to_vec()
-        };
-        pos_stg.unmap();
-
-        let rotations = {
-            let data = rot_stg.slice(..).get_mapped_range();
-            bytemuck::cast_slice::<u8, GpuRotation>(&data).to_vec()
-        };
-        rot_stg.unmap();
-
-        let lin_velocities = {
-            let data = lv_stg.slice(..).get_mapped_range();
-            bytemuck::cast_slice::<u8, GpuVector3>(&data).to_vec()
-        };
-        lv_stg.unmap();
-
-        let ang_velocities = {
-            let data = av_stg.slice(..).get_mapped_range();
-            bytemuck::cast_slice::<u8, GpuVector3>(&data).to_vec()
-        };
-        av_stg.unmap();
-
-        GpuFullState { positions, rotations, lin_velocities, ang_velocities }
-    }
-
-    /// Helper to convert Rapier vector to GPU format (3D).
-    #[cfg(feature = "dim3")]
-    fn vector_to_gpu_from_vec3(v: &Vec3) -> GpuVector3 {
-        GpuVector3 {
-            x: v.x,
-            y: v.y,
-            z: v.z,
-            _padding: 0.0,
+        GpuFullState {
+            positions: self.read(&gpu_buffer.positions_buffer, n),
+            rotations: self.read(&gpu_buffer.rotations_buffer, n),
+            lin_velocities: self.read(&gpu_buffer.lin_velocities_buffer, n),
+            ang_velocities: self.read(&gpu_buffer.ang_velocities_buffer, n),
         }
-    }
-
-    /// Helper to convert Rapier vector to GPU format (2D).
-    #[cfg(feature = "dim2")]
-    fn vector_to_gpu_from_vec2(v: &Vec2) -> GpuVector3 {
-        GpuVector3 {
-            x: v.x,
-            y: v.y,
-            z: 0.0,
-            _padding: 0.0,
-        }
-    }
-
-    /// Helper to convert Rapier vector to GPU format.
-    fn vector_to_gpu(v: &na::Vector3<Real>) -> GpuVector3 {
-        GpuVector3 {
-            x: v.x,
-            y: v.y,
-            z: v.z,
-            _padding: 0.0,
-        }
-    }
-
-    /// Helper to convert Rapier rotation to GPU format (3D).
-    #[cfg(feature = "dim3")]
-    fn rotation_to_gpu(rot: &Quat) -> GpuRotation {
-        GpuRotation {
-            x: rot.x,
-            y: rot.y,
-            z: rot.z,
-            w: rot.w,
-        }
-    }
-
-    /// Helper to convert Rapier rotation to GPU format (2D).
-    #[cfg(feature = "dim2")]
-    fn rotation_to_gpu(rot: &crate::glamx::Rot2) -> GpuRotation {
-        GpuRotation {
-            angle: rot.angle(),
-            _padding: [0.0, 0.0, 0.0],
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_gpu_vector3_size() {
-        assert_eq!(std::mem::size_of::<GpuVector3>(), 16);
-        assert_eq!(std::mem::align_of::<GpuVector3>(), 4);
-    }
-
-    #[test]
-    fn test_gpu_rotation_size() {
-        #[cfg(feature = "dim3")]
-        assert_eq!(std::mem::size_of::<GpuRotation>(), 16);
-        #[cfg(feature = "dim2")]
-        assert_eq!(std::mem::size_of::<GpuRotation>(), 16);
     }
 }

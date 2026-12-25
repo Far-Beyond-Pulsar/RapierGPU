@@ -169,7 +169,7 @@ pub mod geometry;
 pub mod pipeline;
 pub mod utils;
 
-#[cfg(feature = "gpu-acceleration")]
+#[cfg(all(feature = "gpu-acceleration", feature = "f32"))]
 pub mod gpu;
 
 /// Elementary mathematical entities (vectors, matrices, isometries, etc).

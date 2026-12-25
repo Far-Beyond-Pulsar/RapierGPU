@@ -1,313 +1,239 @@
-//! GPU validation tests - compare GPU results against CPU reference.
-//!
-//! This module provides a testing framework to ensure GPU-accelerated
-//! physics produces identical (or numerically equivalent) results to
-//! the CPU implementation.
+//! Parity with the physics pipeline, on a software adapter so no graphics card is needed.
 
-#[cfg(all(test, feature = "gpu-acceleration"))]
-mod tests {
-    use crate::dynamics::{RigidBodyBuilder, RigidBodySet};
-    use crate::geometry::{ColliderBuilder, ColliderSet};
-    use crate::gpu::{GpuContext, BufferManager};
-    use crate::math::{Real, Vector};
-    use approx::assert_relative_eq;
+use super::{BufferManager, GpuContext, GpuIntegrator, GpuResidentState};
+use crate::math::Vector;
+use crate::prelude::*;
 
-    /// Tolerance for floating-point comparisons (CPU vs GPU).
-    const TOLERANCE: Real = 1e-5;
+const DT: f32 = 1.0 / 60.0;
 
-    /// Helper to create a test scene with falling bodies.
-    fn create_test_scene() -> (RigidBodySet, ColliderSet) {
-        let mut bodies = RigidBodySet::new();
-        let mut colliders = ColliderSet::new();
+fn software_context() -> Option<GpuContext> {
+    // DX12 has WARP and Vulkan may have llvmpipe or SwiftShader; all run on the CPU.
+    [wgpu::Backends::DX12, wgpu::Backends::VULKAN]
+        .into_iter()
+        .find_map(|backends| {
+            pollster::block_on(GpuContext::with_adapter_options(backends, true)).ok()
+        })
+}
 
-        // Create a dynamic body
-        let rb = RigidBodyBuilder::dynamic()
-            .translation(Vector::new(0.0, 10.0, 0.0))
-            .linvel(Vector::new(1.0, -2.0, 0.5))
-            .build();
-        let rb_handle = bodies.insert(rb);
+macro_rules! software_or_skip {
+    () => {
+        match software_context() {
+            Some(context) => context,
+            None => {
+                std::eprintln!("skipped: no software adapter");
+                return;
+            }
+        }
+    };
+}
 
-        // Add a collider
+fn vector(x: f32, y: f32) -> Vector {
+    let mut v = Vector::ZERO;
+    v.x = x;
+    v.y = y;
+    v
+}
+
+fn gravity() -> [f32; 3] {
+    [0.0, -9.81, 0.0]
+}
+
+/// Bodies far apart, with everything integration reads set to something non-trivial.
+fn scene() -> (RigidBodySet, ColliderSet) {
+    let mut bodies = RigidBodySet::new();
+    let mut colliders = ColliderSet::new();
+
+    for i in 0..12 {
+        let x = i as f32 * 50.0;
+        let builder = match i {
+            0 => RigidBodyBuilder::fixed(),
+            1 => RigidBodyBuilder::kinematic_velocity_based(),
+            _ => RigidBodyBuilder::dynamic(),
+        };
+        let mut builder = builder
+            .translation(vector(x, 10.0))
+            .linvel(vector(1.0, -2.0))
+            .can_sleep(false);
+        if i == 3 {
+            builder = builder.linear_damping(0.7).angular_damping(1.3);
+        }
+        if i == 4 {
+            builder = builder.gravity_scale(0.25);
+        }
+        if i == 5 {
+            builder = builder.locked_axes(LockedAxes::TRANSLATION_LOCKED_Y);
+        }
+        if i == 6 {
+            builder = builder.lock_rotations();
+        }
         #[cfg(feature = "dim3")]
-        let collider = ColliderBuilder::ball(0.5).build();
+        {
+            builder = builder
+                .rotation(Vector::new(0.3, -0.5, 0.2 * i as f32))
+                .angvel(Vector::new(0.4, 1.1, -0.7));
+            if i == 7 {
+                builder = builder.locked_axes(LockedAxes::ROTATION_LOCKED_X);
+            }
+        }
         #[cfg(feature = "dim2")]
-        let collider = ColliderBuilder::ball(0.5).build();
-        
-        colliders.insert_with_parent(collider, rb_handle, &mut bodies);
+        {
+            builder = builder.rotation(0.2 * i as f32).angvel(1.1);
+        }
+        let handle = bodies.insert(builder);
 
-        // Create another dynamic body
-        let rb2 = RigidBodyBuilder::dynamic()
-            .translation(Vector::new(2.0, 5.0, -1.0))
-            .linvel(Vector::new(-0.5, 1.0, 0.0))
-            .build();
-        let rb2_handle = bodies.insert(rb2);
-
+        // Uneven box away from the body origin: a center of mass and inertia frame.
         #[cfg(feature = "dim3")]
-        let collider2 = ColliderBuilder::cuboid(0.5, 0.5, 0.5).build();
+        let collider = ColliderBuilder::cuboid(0.5, 0.2, 0.1).translation(Vector::new(0.3, 0.1, 0.2));
         #[cfg(feature = "dim2")]
-        let collider2 = ColliderBuilder::cuboid(0.5, 0.5).build();
-        
-        colliders.insert_with_parent(collider2, rb2_handle, &mut bodies);
+        let collider = ColliderBuilder::cuboid(0.5, 0.2).translation(vector(0.3, 0.1));
+        let _ = colliders.insert_with_parent(collider, handle, &mut bodies);
 
-        (bodies, colliders)
-    }
-
-    /// Helper to compare two rigid body sets for equality.
-    fn assert_bodies_equivalent(cpu_bodies: &RigidBodySet, gpu_bodies: &RigidBodySet) {
-        assert_eq!(
-            cpu_bodies.len(),
-            gpu_bodies.len(),
-            "Body count mismatch"
-        );
-
-        for (handle, cpu_body) in cpu_bodies.iter() {
-            let gpu_body = gpu_bodies
-                .get(handle)
-                .expect("GPU missing body that CPU has");
-
-            // Compare positions
-            let cpu_pos = &cpu_body.position().translation;
-            let gpu_pos = &gpu_body.position().translation;
-            
+        let body = &mut bodies[handle];
+        if i >= 2 {
+            body.add_force(vector(0.2, 0.5), true);
             #[cfg(feature = "dim3")]
-            {
-                assert_relative_eq!(cpu_pos.x, gpu_pos.x, epsilon = TOLERANCE);
-                assert_relative_eq!(cpu_pos.y, gpu_pos.y, epsilon = TOLERANCE);
-                assert_relative_eq!(cpu_pos.z, gpu_pos.z, epsilon = TOLERANCE);
-            }
+            body.add_torque(Vector::new(0.01, -0.02, 0.03), true);
             #[cfg(feature = "dim2")]
-            {
-                assert_relative_eq!(cpu_pos.x, gpu_pos.x, epsilon = TOLERANCE);
-                assert_relative_eq!(cpu_pos.y, gpu_pos.y, epsilon = TOLERANCE);
-            }
-
-            // Compare velocities
-            let cpu_vel = cpu_body.linvel();
-            let gpu_vel = gpu_body.linvel();
-            
-            #[cfg(feature = "dim3")]
-            {
-                assert_relative_eq!(cpu_vel.x, gpu_vel.x, epsilon = TOLERANCE);
-                assert_relative_eq!(cpu_vel.y, gpu_vel.y, epsilon = TOLERANCE);
-                assert_relative_eq!(cpu_vel.z, gpu_vel.z, epsilon = TOLERANCE);
-            }
-            #[cfg(feature = "dim2")]
-            {
-                assert_relative_eq!(cpu_vel.x, gpu_vel.x, epsilon = TOLERANCE);
-                assert_relative_eq!(cpu_vel.y, gpu_vel.y, epsilon = TOLERANCE);
-            }
-
-            // Compare angular velocity
-            #[cfg(feature = "dim3")]
-            {
-                let cpu_angvel = cpu_body.angvel();
-                let gpu_angvel = gpu_body.angvel();
-                assert_relative_eq!(cpu_angvel.x, gpu_angvel.x, epsilon = TOLERANCE);
-                assert_relative_eq!(cpu_angvel.y, gpu_angvel.y, epsilon = TOLERANCE);
-                assert_relative_eq!(cpu_angvel.z, gpu_angvel.z, epsilon = TOLERANCE);
-            }
-            #[cfg(feature = "dim2")]
-            {
-                let cpu_angvel = cpu_body.angvel();
-                let gpu_angvel = gpu_body.angvel();
-                assert_relative_eq!(*cpu_angvel, *gpu_angvel, epsilon = TOLERANCE);
-            }
+            body.add_torque(0.03, true);
         }
+        body.recompute_mass_properties_from_colliders(&colliders);
     }
 
-    #[test]
-    fn test_gpu_context_initialization() {
-        // Test that we can initialize GPU context
-        let gpu_ctx = GpuContext::new();
-        
-        if gpu_ctx.is_err() {
-            println!("Skipping GPU test - no suitable GPU found");
-            return;
-        }
+    (bodies, colliders)
+}
 
-        let gpu_ctx = gpu_ctx.unwrap();
-        let info = gpu_ctx.adapter_info();
-        println!("GPU: {} ({:?})", info.name, info.backend);
-    }
+fn step_cpu(bodies: &mut RigidBodySet, colliders: &mut ColliderSet, steps: usize) {
+    let mut pipeline = PhysicsPipeline::new();
+    let parameters = IntegrationParameters {
+        dt: DT,
+        num_solver_iterations: 1,
+        ..Default::default()
+    };
+    let mut islands = IslandManager::new();
+    let mut broad_phase = DefaultBroadPhase::new();
+    let mut narrow_phase = NarrowPhase::new();
+    let mut impulse_joints = ImpulseJointSet::new();
+    let mut multibody_joints = MultibodyJointSet::new();
+    let mut ccd = CCDSolver::new();
+    let [x, y, _] = gravity();
 
-    #[test]
-    fn test_buffer_upload_download() {
-        // Test that we can upload and download data to GPU
-        let gpu_ctx = match GpuContext::new() {
-            Ok(ctx) => ctx,
-            Err(_) => {
-                println!("Skipping GPU test - no suitable GPU found");
-                return;
-            }
-        };
-
-        let (bodies, _colliders) = create_test_scene();
-        
-        let buffer_manager = BufferManager::new(
-            gpu_ctx.device,
-            gpu_ctx.queue
+    for _ in 0..steps {
+        pipeline.step(
+            vector(x, y),
+            &parameters,
+            &mut islands,
+            &mut broad_phase,
+            &mut narrow_phase,
+            bodies,
+            colliders,
+            &mut impulse_joints,
+            &mut multibody_joints,
+            &mut ccd,
+            &(),
+            &(),
         );
-
-        let mut gpu_buffer = buffer_manager.create_rigid_body_buffer(bodies.len());
-        
-        // Upload to GPU
-        buffer_manager.upload_rigid_bodies(&bodies, &mut gpu_buffer);
-        
-        println!(
-            "Uploaded {} bodies to GPU buffer (capacity: {})",
-            gpu_buffer.body_count,
-            gpu_buffer.capacity
-        );
-        
-        // TODO: Add download and comparison when we implement readback
-        assert_eq!(gpu_buffer.body_count, bodies.len());
     }
+}
 
-    #[test]
-    #[ignore] // Enable once integration kernel is implemented
-    fn test_integration_cpu_vs_gpu() {
-        // This test will compare CPU integration against GPU integration
-        let gpu_ctx = match GpuContext::new() {
-            Ok(ctx) => ctx,
-            Err(_) => {
-                println!("Skipping GPU test - no suitable GPU found");
-                return;
-            }
-        };
+#[test]
+fn integration_matches_the_pipeline() {
+    let context = software_or_skip!();
+    let (mut bodies, mut colliders) = scene();
 
-        let (mut cpu_bodies, _colliders) = create_test_scene();
-        let (mut gpu_bodies, _) = create_test_scene();
-
-        let dt = 0.016; // 60 FPS
-
-        // TODO: Run CPU integration
-        // for (_handle, body) in cpu_bodies.iter_mut() {
-        //     body.integrate_forces(dt);
-        // }
-
-        // TODO: Run GPU integration
-        // let buffer_manager = BufferManager::new(
-        //     gpu_ctx.device.clone(),
-        //     gpu_ctx.queue.clone()
-        // );
-        // gpu_integrator.integrate(&mut gpu_bodies, dt);
-
-        // Compare results
-        assert_bodies_equivalent(&cpu_bodies, &gpu_bodies);
+    let manager = BufferManager::new(context.device.clone(), context.queue.clone());
+    let mut buffer = manager.create_rigid_body_buffer(bodies.len());
+    manager.upload_rigid_bodies(&bodies, &mut buffer);
+    let integrator = GpuIntegrator::new(&context.device);
+    for _ in 0..30 {
+        integrator.integrate(&context.device, &context.queue, &buffer, DT, gravity(), false);
     }
+    let gpu = manager.download_full_state(&buffer);
 
-    #[test]
-    #[ignore] // Enable once collision detection is implemented
-    fn test_collision_detection_cpu_vs_gpu() {
-        let gpu_ctx = match GpuContext::new() {
-            Ok(ctx) => ctx,
-            Err(_) => {
-                println!("Skipping GPU test - no suitable GPU found");
-                return;
-            }
-        };
+    step_cpu(&mut bodies, &mut colliders, 30);
 
-        // TODO: Create scene with colliding bodies
-        // TODO: Run CPU collision detection
-        // TODO: Run GPU collision detection
-        // TODO: Compare contact manifolds
-        
-        println!("GPU collision detection test (not yet implemented)");
-    }
-
-    #[test]
-    #[ignore] // Enable once constraint solver is implemented
-    fn test_solver_cpu_vs_gpu() {
-        let gpu_ctx = match GpuContext::new() {
-            Ok(ctx) => ctx,
-            Err(_) => {
-                println!("Skipping GPU test - no suitable GPU found");
-                return;
-            }
-        };
-
-        // TODO: Create scene with constraints
-        // TODO: Run CPU solver
-        // TODO: Run GPU solver
-        // TODO: Compare constraint impulses and body velocities
-        
-        println!("GPU solver test (not yet implemented)");
-    }
-
-    #[test]
-    #[ignore] // Enable for long-running stability tests
-    fn test_long_simulation_cpu_vs_gpu() {
-        // Run a 10-second simulation and ensure CPU and GPU stay in sync
-        let gpu_ctx = match GpuContext::new() {
-            Ok(ctx) => ctx,
-            Err(_) => {
-                println!("Skipping GPU test - no suitable GPU found");
-                return;
-            }
-        };
-
-        let (mut cpu_bodies, cpu_colliders) = create_test_scene();
-        let (mut gpu_bodies, gpu_colliders) = create_test_scene();
-
-        let dt = 0.016; // 60 FPS
-        let steps = 600; // 10 seconds
-
-        for step in 0..steps {
-            // TODO: Step CPU physics
-            // TODO: Step GPU physics
-            
-            // Compare every 60 frames (1 second)
-            if step % 60 == 0 {
-                println!("Comparing at step {}", step);
-                assert_bodies_equivalent(&cpu_bodies, &gpu_bodies);
-            }
+    let close = |a: f32, b: f32, what: &str, i: usize| {
+        assert!((a - b).abs() < 2.0e-3, "body {i} {what}: cpu {a}, gpu {b}");
+    };
+    for (i, (_, body)) in bodies.iter().enumerate() {
+        let t = body.translation();
+        close(t.x, gpu.positions[i].x, "x", i);
+        close(t.y, gpu.positions[i].y, "y", i);
+        close(body.linvel().x, gpu.lin_velocities[i].x, "vx", i);
+        close(body.linvel().y, gpu.lin_velocities[i].y, "vy", i);
+        #[cfg(feature = "dim3")]
+        {
+            close(t.z, gpu.positions[i].z, "z", i);
+            let w = body.angvel();
+            close(w.x, gpu.ang_velocities[i].x, "wx", i);
+            close(w.y, gpu.ang_velocities[i].y, "wy", i);
+            close(w.z, gpu.ang_velocities[i].z, "wz", i);
+            let q = body.rotation();
+            let g = gpu.rotations[i];
+            let dot = q.x * g[0] + q.y * g[1] + q.z * g[2] + q.w * g[3];
+            close(dot.abs(), 1.0, "rotation", i);
         }
-
-        // Final comparison
-        assert_bodies_equivalent(&cpu_bodies, &gpu_bodies);
-    }
-
-    #[test]
-    fn test_stress_test_many_bodies() {
-        // Test with 1000+ bodies to ensure GPU scales
-        let gpu_ctx = match GpuContext::new() {
-            Ok(ctx) => ctx,
-            Err(_) => {
-                println!("Skipping GPU test - no suitable GPU found");
-                return;
-            }
-        };
-
-        let mut bodies = RigidBodySet::new();
-        
-        // Create 1000 bodies in a grid
-        for i in 0..10 {
-            for j in 0..10 {
-                for k in 0..10 {
-                    #[cfg(feature = "dim3")]
-                    let pos = Vector::new(i as Real * 2.0, j as Real * 2.0, k as Real * 2.0);
-                    #[cfg(feature = "dim2")]
-                    let pos = Vector::new(i as Real * 2.0, j as Real * 2.0);
-                    
-                    let rb = RigidBodyBuilder::dynamic()
-                        .translation(pos)
-                        .build();
-                    bodies.insert(rb);
-                }
-            }
+        #[cfg(feature = "dim2")]
+        {
+            close(body.angvel(), gpu.ang_velocities[i].z, "w", i);
+            let angle = gpu.rotations[i][0];
+            close(body.rotation().angle().sin(), angle.sin(), "sin", i);
+            close(body.rotation().angle().cos(), angle.cos(), "cos", i);
         }
+    }
+    assert!((bodies.iter().nth(2).unwrap().1.translation().y - 10.0).abs() > 0.5);
+}
 
-        println!("Created {} bodies", bodies.len());
+#[test]
+fn resident_bodies_keep_their_gpu_state() {
+    let context = software_or_skip!();
+    let mut bodies = RigidBodySet::new();
+    let handles: std::vec::Vec<_> = (0..3)
+        .map(|i| {
+            bodies.insert(
+                RigidBodyBuilder::dynamic()
+                    .translation(vector(i as f32, 0.0))
+                    .linvel(vector(0.0, 1.0 + i as f32))
+                    .additional_mass(1.0),
+            )
+        })
+        .collect();
 
-        let buffer_manager = BufferManager::new(
-            gpu_ctx.device,
-            gpu_ctx.queue
+    // Room for one, so the buffers grow twice.
+    let mut state = GpuResidentState::new(context.device.clone(), context.queue.clone(), 1);
+    let integrator = GpuIntegrator::new(&context.device);
+    let step = |state: &GpuResidentState| {
+        integrator.integrate(
+            &context.device,
+            &context.queue,
+            state.gpu_buffer(),
+            DT,
+            [0.0; 3],
+            false,
+        )
+    };
+
+    state.mark_added(handles[0]);
+    state.sync_to_gpu(&bodies);
+    step(&state);
+    state.mark_added(handles[1]);
+    state.mark_added(handles[2]);
+    state.sync_to_gpu(&bodies);
+    step(&state);
+
+    // The last body moves into the freed slot with the state the GPU computed.
+    state.mark_removed(handles[0]);
+    state.sync_to_gpu(&bodies);
+    step(&state);
+
+    assert_eq!(state.body_count(), 2);
+    let (positions, _) = state.readback_for_rendering();
+    for (i, steps) in [(1, 2.0), (2, 2.0)] {
+        let index = state.index_of(handles[i]).unwrap();
+        let expected = (1.0 + i as f32) * DT * steps;
+        assert!(
+            (positions[index].y - expected).abs() < 1.0e-5,
+            "body {i}: {} instead of {expected}",
+            positions[index].y
         );
-
-        let mut gpu_buffer = buffer_manager.create_rigid_body_buffer(bodies.len());
-        buffer_manager.upload_rigid_bodies(&bodies, &mut gpu_buffer);
-
-        assert_eq!(gpu_buffer.body_count, bodies.len());
-        println!("Successfully uploaded {} bodies to GPU", gpu_buffer.body_count);
     }
 }
